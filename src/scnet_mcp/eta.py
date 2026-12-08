@@ -1,0 +1,132 @@
+"""Estimate the remaining q-point phase from bounded recent observations."""
+import math
+from statistics import median
+
+
+def _counter(progress):
+    if "work_total" in progress:
+        return {**progress, "q_current": progress.get("work_current"), "q_total": progress.get("work_total")}
+    return progress
+
+
+def _q_phase(progress):
+    current, total = progress.get("q_current"), progress.get("q_total")
+    return (type(current) is int and type(total) is int and 0 <= current <= total
+            and total > 0 and not progress.get("iteration")
+            and not progress.get("native_error") and not progress.get("native_footer"))
+
+
+def estimate_progress(progress: dict, *, now: float, previous: dict | None = None,
+                      previous_at: float | None = None, active: bool = True,
+                      elapsed_s: int | None = None, previous_elapsed_s: int | None = None) -> dict:
+    result = {key: value for key, value in progress.items() if not key.startswith("eta_")}
+    progress = _counter(progress)
+    previous = _counter(previous or {})
+    if not active:
+        return {**result, "eta_state": "inactive"}
+    if progress.get("native_error"):
+        return {**result, "eta_state": "error"}
+    if progress.get("iteration_not_converged"):
+        return {**result, "eta_state": "not_converged"}
+    if progress.get("native_footer") and progress.get("program"):
+        return {**result, "eta_state": "program_complete"}
+    if progress.get("iteration"):
+        return {**result, "eta_state": "iteration"}
+    if not _q_phase(progress):
+        return {**result, "eta_state": "unavailable"}
+    current, total = progress["q_current"], progress["q_total"]
+    if current == total:
+        return {**result, "eta_state": "phase_complete"}
+    previous = previous or {}
+    same_phase = (_q_phase(previous) and all(progress.get(key) == previous.get(key)
+                  for key in ("job_id", "log_path", "q_total", "program", "phase", "phase_cycle", "temperature_k"))
+                  and current >= previous["q_current"]
+                  and not (elapsed_s is not None and previous_elapsed_s is not None
+                           and elapsed_s < previous_elapsed_s))
+    samples = []
+    if same_phase:
+        raw = previous.get("eta_samples", [])
+        if not raw and previous_at is not None:
+            raw = [[previous_at, previous["q_current"]]]
+        for sample in raw[-32:]:
+            if (not isinstance(sample, (list, tuple)) or len(sample) != 2
+                    or not isinstance(sample[0], (int, float)) or not math.isfinite(sample[0])
+                    or type(sample[1]) is not int or not 0 <= sample[1] <= current):
+                samples = []
+                break
+            if samples and (sample[0] <= samples[-1][0] or sample[1] < samples[-1][1]):
+                samples = []
+                break
+            samples.append([sample[0], sample[1]])
+    intervals = [b[0]-a[0] for a, b in zip(samples, samples[1:])]
+    interval = median(intervals[-5:]) if intervals else 60
+    # Discard clock changes and long disconnected gaps; do not infer speed there.
+    if samples and (now <= samples[-1][0] or now-samples[-1][0] > max(600, 4*interval)):
+        samples = []
+    samples = [sample for sample in samples if sample[0] >= now-600]
+    samples.append([now, current])
+    samples = samples[-32:]
+    result["eta_samples"] = samples
+    last_change = samples[0][0]
+    for a, b in zip(samples, samples[1:]):
+        if b[1] > a[1]:
+            last_change = b[0]
+    if now-last_change >= min(600, max(180, 3*interval)):
+        return {**result, "eta_state": "stalled"}
+    span = now-samples[0][0]
+    advanced = current-samples[0][1]
+    if span < 30 or advanced <= 0:
+        return {**result, "eta_state": "collecting"}
+    speed = advanced/span
+    return {**result, "eta_state": "estimated", "eta_seconds": (total-current)/speed,
+            "eta_rate": speed, "eta_window_s": span}
+
+
+def _span(seconds: float) -> str:
+    minutes = max(1, math.ceil(seconds/60))
+    days, rest = divmod(minutes, 1440)
+    hours, minutes = divmod(rest, 60)
+    label = (f"{days}天" if days else "")+(f"{hours}小时" if hours else "")
+    return label+(f"{minutes}分" if minutes else "")
+
+
+def _array_estimate(progress: dict) -> bool:
+    return (progress.get("eta_state") in {"unavailable", "iteration", "phase_complete", "program_complete", None}
+            and isinstance(progress.get("array_eta_s"), (int, float)))
+
+
+def eta_labels(progress: dict, *, recent: bool, running: bool, age_s: float | None = None) -> tuple[str, str]:
+    if not running:
+        return "预计剩余：—", ""
+    state = progress.get("eta_state")
+    if not recent:
+        # Cached or offline: count the last estimate down instead of hiding it,
+        # but never show the old speed and never past the estimate itself.
+        if state == "estimated":
+            prefix, remaining = "本阶段剩余约 ", progress["eta_seconds"]
+        elif _array_estimate(progress):
+            prefix, remaining = "数组全部完成约需 ", progress["array_eta_s"]
+        else:
+            remaining = None
+        if remaining is not None and age_s is not None and 0 <= age_s < remaining:
+            return (prefix+_span(remaining-age_s)+" · 待同步",
+                    f"{_span(age_s)}前的估算，已扣除经过时间；数据更新后重新估算")
+        return "预计剩余：等待同步", "数据更新后继续估算"
+    if state == "estimated":
+        return ("本阶段剩余约 "+_span(progress["eta_seconds"]),
+                f"最近 {max(1, math.ceil(progress['eta_window_s']/60))} 分钟速度 · {progress['eta_rate']*60:,.1f} {progress.get('work_unit', '点')}/分")
+    if _array_estimate(progress):
+        # Per-task progress has no known total; the array's finished tasks give a typical duration.
+        return ("数组全部完成约需 "+_span(progress["array_eta_s"]),
+                f"按 {progress.get('array_basis', 0)} 个已完成任务中位用时 {_span(progress['array_task_typical_s'])}"
+                f" · {progress.get('array_running', 0)} 个并行估算")
+    labels = {
+        "collecting": ("预计剩余：采样中", "等待下一次进度变化"),
+        "stalled": ("预计剩余：等待进度更新", "近期进度未推进，暂不估算"),
+        "phase_complete": ("本阶段已完成", "等待后续阶段；总剩余时间未知"),
+        "program_complete": ("程序已结束", "等待调度确认；物理收敛仍需核验"),
+        "iteration": ("预计剩余：暂无法估算", "迭代收敛步数未知"),
+        "error": ("预计剩余：暂停估算", "计算日志报告错误"),
+        "not_converged": ("预计剩余：暂停估算", "日志报告未收敛，需检查结果"),
+    }
+    return labels.get(state, ("预计剩余：等待进度", "识别到有明确总量的阶段后估算"))

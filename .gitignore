@@ -1,6 +1,7 @@
 # Personal settings and local reports
 config.toml
 config.local.toml
+widget.local.json
 codex-config.toml
 verification-*.json
 .state/

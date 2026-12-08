@@ -11,10 +11,12 @@ requires-python = ">=3.11"
 dependencies = ["mcp>=1.26,<2"]
 
 [project.scripts]
+scnet = "scnet_mcp.direct:main"
 scnet-mcp = "scnet_mcp.server:main"
+scnet-widget = "scnet_mcp.widget:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/scnet_mcp"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/tests", "/scripts", "/README.md", "/README.en.md", "/pyproject.toml", "/uv.lock", "/config.example.toml", "/codex-config.example.toml", "/install-codex.ps1", "/install-codex.sh"]
+include = ["/src", "/tests", "/scripts", "/README.md", "/README.en.md", "/CHANGELOG.md", "/pyproject.toml", "/uv.lock", "/config.example.toml", "/codex-config.example.toml", "/install-codex.ps1", "/install-codex.sh", "/scnet.ps1", "/launch-widget.pyw", "/启动超算挂件.vbs", "/widget.example.json"]

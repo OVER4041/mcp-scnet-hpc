@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import shlex
 import shutil
+import subprocess
 
 from .config import BridgeError, Cluster, Settings
 
@@ -66,6 +67,7 @@ class SSH:
             raise BridgeError("Choose either input_bytes or input_path")
         process = await asyncio.create_subprocess_exec(
             *self.arguments(cluster, script),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             stdin=asyncio.subprocess.PIPE if input_bytes is not None or input_path is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
