@@ -74,9 +74,11 @@ def estimate_progress(progress: dict, *, now: float, previous: dict | None = Non
     samples = [sample for index, sample in enumerate(kept)
                if index in (0, len(kept)-1) or not kept[index-1][1] == sample[1] == kept[index+1][1]][-32:]
     result["eta_samples"] = samples
-    changes = [b[0] for a, b in zip(samples, samples[1:]) if b[1] > a[1]]
-    last_change = changes[-1] if changes else samples[0][0]
-    gaps = [b-a for a, b in zip(changes, changes[1:])]
+    steps = [b for a, b in zip(samples, samples[1:]) if b[1] > a[1]]  # [time seen, count]
+    last_change = steps[-1][0] if steps else samples[0][0]
+    # The wait before the first step seen is a lower bound on the step time.
+    marks = [samples[0][0]]+[time for time, _ in steps]
+    gaps = [b-a for a, b in zip(marks, marks[1:])]
     patience = min(600, max(180, 3*interval))
     if gaps:
         # A counter that normally steps every few minutes is not stalled between steps.
@@ -87,8 +89,22 @@ def estimate_progress(progress: dict, *, now: float, previous: dict | None = Non
     advanced = current-samples[0][1]
     if span < 30 or advanced <= 0:
         return {**result, "eta_state": "collecting"}
-    speed = advanced/span
-    return {**result, "eta_state": "estimated", "eta_seconds": (total-current)/speed,
+    # From the first step seen (or the window start while only one is seen) to the
+    # last step: a time-to-now rate would sag between steps and jump at the next one.
+    anchor = steps[0] if len(steps) >= 2 else samples[0]
+    typical = median(gaps[-5:]) if gaps else interval
+    # Once the current step runs past 1.5x the usual step time, the plateau counts
+    # (time-to-now rate), so a real slowdown raises the estimate before the next step.
+    overdue = now-last_change > 1.5*typical
+    if steps and not overdue and steps[-1][0] > anchor[0] and steps[-1][1] > anchor[1]:
+        span = steps[-1][0]-anchor[0]
+        speed = (steps[-1][1]-anchor[1])/span
+        # The step in progress is credited, but never by more than one step.
+        remaining = max(0.0, (total-current)/speed - min(now-last_change, 0.9/speed))
+    else:
+        speed = advanced/span
+        remaining = (total-current)/speed
+    return {**result, "eta_state": "estimated", "eta_seconds": remaining,
             "eta_rate": speed, "eta_window_s": span, "eta_steps": advanced}
 
 

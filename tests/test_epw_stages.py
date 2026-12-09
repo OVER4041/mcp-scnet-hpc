@@ -217,6 +217,25 @@ class SlowCounterEstimateTests(unittest.TestCase):
                                                               "work_total": 255}, now=10_000))
         self.assertIn("仅 1 步，误差较大", eta_labels(early, recent=True, running=True)[1])
 
+    def test_estimate_holds_between_slow_steps_and_waits_for_the_first(self):
+        from scnet_mcp.eta import estimate_progress
+        result, states, estimates = None, [], []
+        for index in range(40):  # refresh every 97 s, one step every 330 s
+            now = 10_000+index*97
+            current = 22+int(index*97/330)
+            result = estimate_progress({"job_id": "2", "phase": "phonon_selfenergy", "work_current": current,
+                                        "work_total": 255}, now=now, previous=result)
+            states.append(result["eta_state"])
+            if result["eta_state"] == "estimated":
+                estimates.append((current, result["eta_seconds"]))
+        self.assertNotIn("stalled", states)  # waiting for the first step is not a stall
+        # With the same count, later readings only count down (no sawtooth upward jumps).
+        for (count_a, eta_a), (count_b, eta_b) in zip(estimates, estimates[1:]):
+            if count_a == count_b:
+                self.assertLessEqual(eta_b, eta_a)
+        expected = (255-estimates[-1][0])*330
+        self.assertLess(abs(estimates[-1][1]-expected)/expected, 0.12)
+
     def test_a_real_stop_is_still_reported_as_stalled(self):
         from scnet_mcp.eta import estimate_progress
         result = None

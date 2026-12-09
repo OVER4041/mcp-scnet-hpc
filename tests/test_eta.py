@@ -33,8 +33,12 @@ class ETATests(unittest.TestCase):
         first = self.observe(100, 1000)
         second = self.observe(200, 1060, first)
         third = self.observe(200, 1120, second)
-        self.assertAlmostEqual(third["eta_seconds"], 960)
-        for now in (1180, 1240): third = self.observe(200, now, third)
+        # Within the usual step time the estimate only counts down ...
+        self.assertAlmostEqual(third["eta_seconds"], 480, delta=1)
+        # ... an overdue step (>1.5x usual) brings the flat time into the speed.
+        third = self.observe(200, 1180, third)
+        self.assertAlmostEqual(third["eta_seconds"], 1440)
+        third = self.observe(200, 1240, third)
         self.assertEqual(third["eta_state"], "stalled")
         self.assertNotIn("eta_seconds", third)
         resumed = self.observe(300, 1300, third)
