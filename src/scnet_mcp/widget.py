@@ -102,6 +102,8 @@ def short_progress(progress: dict) -> str:
         return f"迭代 {progress['iteration']}"
     if progress.get("scf_iteration"):
         return f"SCF {progress['scf_iteration']} 步"
+    if progress.get("coarse_q_done"):
+        return f"q {progress['coarse_q_done']}"
     if progress.get("phase_label"):
         return progress["phase_label"].split(" · ")[-1][:7]
     return "读取中" if not progress else "—"

@@ -44,10 +44,31 @@ def scheduler_job_id(output: str, identifier: str) -> str | None:
 
 def discovery_paths(output: str, identifier: str) -> tuple[str | None, list[str]]:
     """Resolve scheduler paths and simple stdout redirects without shell evaluation."""
+    directory, candidates, _ = _scan(output, identifier)
+    return directory, candidates
+
+
+def discovery_recent(output: str, identifier: str) -> list[str]:
+    """Log-like literal arguments, e.g. `run epw.x in.in epw.out` where a shell
+    function performs the redirect. They are only read if written since the job
+    started, so an older run's output with the same name is never shown."""
+    return _scan(output, identifier)[2]
+
+
+def job_started(output: str) -> str | None:
+    start = re.search(r"\bStartTime=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)", output.partition(SCRIPT_MARKER+"\n")[0])
+    return start[1] if start else None
+
+
+BLOCK_OPEN = {"if", "for", "while", "until", "case", "select", "{"}
+BLOCK_CLOSE = {"fi", "done", "esac", "}"}
+
+
+def _scan(output: str, identifier: str) -> tuple[str | None, list[str], list[str]]:
     header, _, script = output.partition(SCRIPT_MARKER+"\n")
     root, _, metadata = header.partition("\n")
     if not root.startswith("/") or root == "/":
-        return None, []
+        return None, [], []
     fields = dict(re.findall(r"(?:^|\s)([A-Za-z][A-Za-z0-9]*)=(.*?)(?=\s[A-Za-z][A-Za-z0-9]*=|$)", metadata.strip()))
     work = fields.get("WorkDir", "")
     directory = relative_path(work, root) if work.startswith("/") else None
@@ -67,8 +88,11 @@ def discovery_paths(output: str, identifier: str) -> tuple[str | None, list[str]
         return value if not any(c in value for c in "$`*?\n") else ""
 
     cwd = directory
+    recent = []
+    depth = 0
     # Only straight-line literal assignments/cd and simple redirects are supported.
-    # Unknown control flow/cd invalidates cwd until another literal absolute cd.
+    # A cd inside control flow or a function body makes cwd unknown until another
+    # literal absolute cd; blocks without cd keep the current directory.
     for line in script.replace("\\\n", " ").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
@@ -79,8 +103,14 @@ def discovery_paths(output: str, identifier: str) -> tuple[str | None, list[str]
             continue
         if not tokens:
             continue
-        if tokens[0] in {"if", "for", "while", "until", "case", "function"}:
+        opened = sum(token in BLOCK_OPEN or token == "function" for token in tokens)
+        closed = sum(token in BLOCK_CLOSE for token in tokens)
+        inside = depth > 0 or opened > 0
+        depth = max(0, depth+opened-closed)
+        if inside and "cd" in tokens:
             cwd = None
+            continue
+        if tokens[0] in BLOCK_OPEN or tokens[0] == "function" or re.fullmatch(r"[A-Za-z_]\w*\(\)", tokens[0]):
             continue
         assignment = re.fullmatch(r"(?:export\s+)?([A-Za-z_]\w*)=(.*)", line)
         if assignment:
@@ -110,6 +140,12 @@ def discovery_paths(output: str, identifier: str) -> tuple[str | None, list[str]
             path = relative_path(target, root, cwd) if target else None
             if path and PurePosixPath(path).suffix.lower() in {".out", ".log", ".txt"}:
                 candidates.append(path)
+        if depth == 0 and not inside:
+            for token in tokens[1:]:
+                value = expand(token) if not token.startswith("-") else ""
+                path = relative_path(value, root, cwd) if value else None
+                if path and PurePosixPath(path).suffix.lower() in {".out", ".log"}:
+                    recent.append(path)
     for key in ("StdOut", "StdErr"):
         target = fields.get(key, "").replace("%j", identifier)
         if "_" in identifier:
@@ -118,7 +154,9 @@ def discovery_paths(output: str, identifier: str) -> tuple[str | None, list[str]
         path = relative_path(target, root, directory or "") if target and "%" not in target else None
         if path:
             candidates.append(path)
-    return directory, list(dict.fromkeys(candidates))[-6:]
+    candidates = list(dict.fromkeys(candidates))[-6:]
+    recent = [path for path in dict.fromkeys(recent) if path not in candidates][-12:]
+    return directory, candidates, recent
 
 
 def discovery_window(output: str, identifier: str) -> tuple[str, str] | None:
@@ -135,7 +173,7 @@ def discovery_window(output: str, identifier: str) -> tuple[str, str] | None:
 
 
 def log_read_script(identifier: str, directory: str | None, candidates: list[str], *, window=None,
-                    scheduler_id: str | None = None) -> str:
+                    scheduler_id: str | None = None, recent: list[str] = (), started: str | None = None) -> str:
     """Read at most six small tails, checking real paths including symlinks."""
     body = r'''
 widget_read_log() {
@@ -151,9 +189,21 @@ widget_read_log() {
   elif test "$(stat -c %s -- "$file")" -gt 8192; then
     head -c 2048 -- "$file"
     printf '\n'
+    # Long ASCII banners (EPW) push the program line past the head.
+    head -c 16384 -- "$file" | grep -m 1 -aE '^[[:space:]]*Program [A-Za-z0-9]+ v' | cut -c 1-120 || true
     tail -c 6144 -- "$file" | tail -n 160
   else
     cat -- "$file"
+  fi
+  # EPW never prints the coarse q grid; take nq1..nq3 from the same-named input.
+  local input="${file%.*}.in" real
+  if [[ "$file" != "$input" ]] && head -c 4096 -- "$file" | grep -q 'Program EPW'; then
+    real=$(realpath -e -- "$input" 2>/dev/null) || real=''
+    case "$real" in "$root"/*)
+      if test -f "$real" && test "$(stat -c %s -- "$real")" -le 65536; then
+        printf '\n__SCNET_INPUT__ %s\n' "$(grep -ioE '\bnq[123][[:space:]]*=[[:space:]]*[0-9]+' -- "$real" | head -n 3 | tr '\n' ' ')"
+      fi;;
+    esac
   fi
   } | tr -d '\000'
   printf '\0'
@@ -163,10 +213,18 @@ widget_read_log() {
         start, end = window
         body += f"widget_since=$(date -d {quote(start)} +%s 2>/dev/null) || widget_since=0\n"
         body += f"widget_until=$(date -d {quote(end)} +%s 2>/dev/null) || widget_until=0\n" if end else "widget_until=0\n"
+    if recent and started:
+        body += f"widget_started=$(date -d {quote(started)} +%s 2>/dev/null) || widget_started=0\n"
     # Explicit/scheduler paths and job-id-matched files are sorted together by mtime.
     body += "{\n"
     for path in candidates:
         body += f"printf '%s\\0' {quote(path)}\n"
+    if started:
+        for path in recent:
+            # Named by this job's script, but only once rewritten during this job.
+            body += (f"if test \"$widget_started\" -gt 0 && test -f {quote(path)} && "
+                     f"test \"$(stat -c %Y -- {quote(path)})\" -ge \"$((widget_started-2))\"; then "
+                     f"printf '%s\\0' {quote(path)}; fi\n")
     if directory and directory != ".":
         # Drivers can give each allocation its own directory under runs/.
         # The directory name ties fixed filenames to one job even in a shared WorkDir.

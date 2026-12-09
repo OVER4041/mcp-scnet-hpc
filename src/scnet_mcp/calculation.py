@@ -184,6 +184,11 @@ def calculation_labels(progress: dict) -> tuple[str, str, str, float]:
             details.append(f"相对变化 {progress['relative_change']:.2e}")
     elif progress.get("scf_iteration"):
         value = f"SCF 第 {progress['scf_iteration']} 步"
+    elif progress.get("coarse_q_done"):
+        value = f"已完成 {progress['coarse_q_done']} 个 q 点"
+        details.append("粗网格总数未知（未找到同名 .in 的 nq1–nq3）")
+    if progress.get("irreducible_q"):
+        details.append(f"不可约 q #{progress['irreducible_q']}")
     if progress.get("representation"):
         details.append(f"不可约表示 #{progress['representation']}")
     if progress.get("q_coordinates"):
@@ -222,5 +227,8 @@ def evidence_rank(progress: dict) -> int:
     if progress.get("native_error"):
         return 3
     if progress.get("program") and progress.get("phase") == "initializing":
+        return 1
+    # An earlier step that ended normally yields to the step now running (newest file wins).
+    if progress.get("native_footer") and not progress.get("iteration_not_converged"):
         return 1
     return 2 if progress else 0

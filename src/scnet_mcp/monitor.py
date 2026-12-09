@@ -3,6 +3,7 @@ import asyncio
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import re
 from statistics import median
@@ -11,8 +12,8 @@ import time
 from .bridge import Bridge, job_id
 from .config import BridgeError, Settings
 from .bridge import remote_path
-from .log_discovery import (SCRIPT_MARKER, discovery_paths, discovery_window, log_read_script,
-                            read_log_records, scheduler_job_id)
+from .log_discovery import (SCRIPT_MARKER, discovery_paths, discovery_recent, discovery_window, job_started,
+                            log_read_script, read_log_records, scheduler_job_id)
 from .eta import estimate_progress
 from .calculation import parse_calculation, parse_sidecar, evidence_rank
 
@@ -138,20 +139,60 @@ def parse_progress(text: str, path: str = "") -> dict:
     if "Total program execution" in text:
         result["native_footer"] = True
     if re.search(r"^\s*Program EPW\b", text, re.M) and not (result.get("q_total") or result.get("iteration")):
-        phase, label = "initializing", "EPW · 初始化"
-        if "Finished reading Wann rep data" in text:
-            phase, label = "checkpoint_loaded", "EPW · 已读 Wannier 数据"
+        result.update(epw_stage(text))
         for axis in ("k", "q"):
             meshes = re.findall(rf"Size of {axis} point mesh for interpolation:\s*(\d+)", text)
             if meshes:
                 result[f"epw_{axis}_mesh_size"] = int(meshes[-1])
-                phase, label = "mesh_setup", "EPW · 准备细网格"
-        if "We only need to compute" in text:
-            phase, label = "fine_grid", "EPW · 细网格计算"
-        if re.search(r"^\s*JOB DONE\.", text, re.M) or result.get("native_footer"):
-            phase, label = "finished", "EPW · 程序正常结束"
+        if result.get("phase") == "finished":
             result["native_footer"] = True
-        result.update(program="EPW", phase=phase, phase_label=label)
+    return result
+
+
+# EPW stages in program order; the marker found last in the visible log wins.
+EPW_STAGES = (
+    (r"Reading input from|Reading xml data", "initializing", "EPW · 初始化"),
+    (r"Wannierization on|Initializing Wannier90|AMN calculated|MMN calculated", "wannier_overlaps", "EPW · Wannier 投影与重叠矩阵"),
+    (r"Running Wannier90", "wannier90", "EPW · Wannier90 局域化"),
+    (r"Calculating kgmap", "kgmap", "EPW · 计算 k 点映射"),
+    (r"irreducible q point #|^\s*q\(\s*\d+\s*\)\s*=", "coarse_elph", "EPW · 粗网格电声矩阵"),
+    (r"Velocity matrix elements|Inside velocity step", "velocity", "EPW · 速度矩阵元"),
+    (r"Bloch2wane:", "bloch2wane", "EPW · 电子 Bloch→Wannier"),
+    (r"Bloch2wanp:", "bloch2wanp", "EPW · 声子 Bloch→Wannier"),
+    (r"Writing Hamiltonian, Dynamical matrix and EP vertex", "writing_wannier", "EPW · 写出 Wannier 表象"),
+    (r"Reading Hamiltonian, Dynamical matrix and EP vertex|Finished reading Wann rep data", "checkpoint_loaded", "EPW · 已读 Wannier 数据"),
+    (r"Size of [kq] point mesh for interpolation", "mesh_setup", "EPW · 准备细网格"),
+    (r"We only need to compute", "fine_grid", "EPW · 细网格计算"),
+    (r"^\s*JOB DONE\.|Total program execution", "finished", "EPW · 程序正常结束"),
+)
+
+
+def epw_stage(text: str) -> dict:
+    position, phase, label = -1, "initializing", "EPW · 初始化"
+    for pattern, name, caption in EPW_STAGES:
+        for match in re.finditer(pattern, text, re.M):
+            if match.start() >= position:
+                position, phase, label = match.start(), name, caption
+    result = {"program": "EPW", "phase": phase, "phase_label": label}
+    if phase in {"bloch2wane", "bloch2wanp"}:
+        counts = re.findall(rf"{'Bloch2wane' if phase == 'bloch2wane' else 'Bloch2wanp'}:\s*(\d+)\s*/\s*(\d+)", text)
+        current, total = map(int, counts[-1])
+        if 0 <= current <= total and total > 0:
+            result.update(work_current=current, work_total=total,
+                          work_unit="个 k 点" if phase == "bloch2wane" else "个 q 点")
+    elif phase == "coarse_elph":
+        done = re.findall(r"^\s*q\(\s*(\d+)\s*\)\s*=", text, re.M)
+        irreducible = re.findall(r"irreducible q point #\s*(\d+)", text)
+        if irreducible:
+            result["irreducible_q"] = int(irreducible[-1])
+        grid = dict(re.findall(r"\bnq([123])\s*=\s*(\d+)", text.rpartition("__SCNET_INPUT__")[2], re.I)) \
+            if "__SCNET_INPUT__" in text else {}
+        total = math.prod(int(grid[axis]) for axis in "123") if len(grid) == 3 else 0
+        current = int(done[-1]) if done else 0
+        if total and 0 <= current <= total:
+            result.update(work_current=current, work_total=total, work_unit="个粗网格 q 点")
+        elif current:
+            result["coarse_q_done"] = current
     return result
 
 
@@ -285,7 +326,7 @@ class SlurmMonitor:
     async def fetch_progress(self, identifier: str, log_path: str | None) -> dict:
         identifier = job_id(identifier)
         if log_path:
-            directory, candidates, scheduler = None, [remote_path(log_path)], None
+            directory, candidates, scheduler, recent, started = None, [remote_path(log_path)], None, [], None
         else:
             cached = self.log_locations.get(identifier)
             if cached is None or time.monotonic()-cached[0] > 300:
@@ -305,10 +346,11 @@ class SlurmMonitor:
                 directory, candidates = discovery_paths(metadata.stdout, identifier)
                 window = discovery_window(metadata.stdout, identifier)
                 scheduler = scheduler_job_id(metadata.stdout, identifier)
+                recent, started = discovery_recent(metadata.stdout, identifier), job_started(metadata.stdout)
                 if directory is not None or candidates:
-                    self.log_locations[identifier] = (time.monotonic(), directory, candidates, window, scheduler)
+                    self.log_locations[identifier] = (time.monotonic(), directory, candidates, window, scheduler, recent, started)
             else:
-                _, directory, candidates, window, scheduler = cached
+                _, directory, candidates, window, scheduler, recent, started = cached
         progress = {"job_id": identifier, "log_source": "configured" if log_path else "automatic"}
         # Array tasks also report the whole array's completion; it shares the log round trip.
         parent = identifier.split("_", 1)[0] if re.fullmatch(r"[1-9]\d*_\d+", identifier) else None
@@ -320,7 +362,8 @@ class SlurmMonitor:
             return {**progress, "log_status": "未发现日志位置，可在 job_logs 指定路径"}
         result = await self.bridge.run(self.cluster, prefix+log_read_script(identifier, directory, candidates,
                                        window=None if log_path else window,
-                                       scheduler_id=None if log_path else scheduler))
+                                       scheduler_id=None if log_path else scheduler,
+                                       recent=recent, started=started))
         if result.truncated:
             raise BridgeError("日志返回超过读取上限")
         output = result.stdout

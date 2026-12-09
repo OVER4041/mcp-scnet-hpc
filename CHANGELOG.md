@@ -1,5 +1,12 @@
 # 更新日志 / Changelog
 
+## 未发布 — 2026-12-09
+
+- EPW Wannier 化运行（`wannierize`/`epwwrite`）识别完整阶段：Wannier 投影与重叠矩阵、Wannier90 局域化、k 点映射、粗网格电声矩阵、速度矩阵元、电子/声子 Bloch→Wannier、写出 Wannier 表象，以及原有的细网格阶段；以日志中最后出现的阶段为准。
+- 粗网格电声阶段按 `q( N )` 计数，并从同名 `.in` 的 `nq1–nq3` 取总数（如 35/64）；Bloch→Wannier 阶段使用 EPW 自身的 `n / 总数` 计数；均可估算本阶段剩余时间。
+- 脚本中经 shell 函数重定向的日志（如 `run epw.x epw_wannier.in epw_wannier.out`）按字面参数发现，仅在本作业开始后被写入时才读取；`if`/函数等不含 `cd` 的代码块不再使当前目录失效。
+- EPW 的长横幅使 `Program EPW` 超出头部读取范围，现额外取前 16 KiB 内的程序行；已正常结束的前序步骤不再压过正在运行的程序日志。
+
 ## 未发布 — 2026-12-08
 
 - 支持 Slurm 作业数组任务的进度识别：按任务自身的 JobId（脚本内 `$SLURM_JOB_ID`）在作业目录下最多 4 层查找日志，覆盖 `mktemp` 等动态命名、无扩展名的输出；跳过输入文件、二进制文件和 scratch 目录。
