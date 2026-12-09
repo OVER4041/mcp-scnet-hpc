@@ -20,7 +20,7 @@ from .topmost import TopmostController
 from .eta import eta_labels
 from .calculation import array_labels, calculation_labels
 from .monitor import (Job, PENDING, RUNNING, TERMINAL, SlurmMonitor, Snapshot, job_order,
-                      duration_label, pending_seconds, project_totals)
+                      duration_label, pending_seconds, job_totals)
 
 BG = "#101722"
 CARD = "#182231"
@@ -56,14 +56,12 @@ class Options:
     opacity: float = 0.97
     watched_jobs: list[str] = field(default_factory=list)
     job_logs: dict[str, str] = field(default_factory=dict)
-    ledger: Path | None = None
 
     @classmethod
     def load(cls, path: Path | None, config: Path | None = None, cluster: str | None = None):
         data = json.loads(path.read_text("utf8")) if path else {}
         base = path.resolve().parent if path else Path.cwd()
         server_config = config or base / data.get("server_config", "config.toml")
-        ledger = base / data["project_ledger"] if data.get("project_ledger") else None
         interval = int(data.get("refresh_seconds", 60))
         if not 30 <= interval <= 3600:
             raise BridgeError("刷新间隔应在 30 到 3600 秒之间")
@@ -71,7 +69,7 @@ class Options:
                    bool(data.get("always_on_top", True)),
                    max(0.8, min(1.0, float(data.get("opacity", .97)))),
                    [str(value) for value in data.get("watched_jobs", [])],
-                   dict(data.get("job_logs", {})), ledger.resolve() if ledger else None)
+                   dict(data.get("job_logs", {})))
 
 
 def memory_label(value: str) -> str:
@@ -296,7 +294,7 @@ class Widget:
         self.tree.bind("<<TreeviewSelect>>", self.select_job)
         totals = tk.Frame(self.body, bg=CARD)
         totals.pack(fill="x", padx=15, pady=(0, 12))
-        self.label(totals, "本轮累计 · 含失败与续算", color=MUTED, size=8, anchor="w").pack(fill="x", padx=12, pady=(10, 6))
+        self.label(totals, "列表作业累计 · 排队、运行中及今日结束", color=MUTED, size=8, anchor="w").pack(fill="x", padx=12, pady=(10, 6))
         values = tk.Frame(totals, bg=CARD)
         values.pack(fill="x", padx=12, pady=(0, 10))
         self.total_time = self.label(values, "—", size=12, bold=True)
@@ -541,9 +539,9 @@ class Widget:
             if self.focus in self.tree.get_children():
                 self.tree.selection_set(self.focus)
         self.active_count.configure(text=f"{counts['active']} 个活跃作业")
-        totals = project_totals(self.options.ledger, snap, advance)
-        self.total_time.configure(text=duration_label(totals[0], short=True) if totals else "未关联项目账本")
-        self.core_hours.configure(text=f"{totals[1]:,.1f} 核时" if totals else "")
+        elapsed, core_hours = job_totals(snap, advance)
+        self.total_time.configure(text=duration_label(elapsed, short=True) if snap.jobs else "—")
+        self.core_hours.configure(text=f"{core_hours:,.1f} 核时" if snap.jobs else "— 核时")
         stamp = datetime.fromtimestamp(snap.received_at).strftime("%H:%M:%S")
         footer = f"{stamp} 已同步  ·  每 {self.options.refresh_seconds} 秒刷新" if recent else f"{stamp} 上次记录  ·  计时已冻结"
         if snap.warnings and recent:

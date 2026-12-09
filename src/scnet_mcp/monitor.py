@@ -469,30 +469,20 @@ fi
         return snapshot
 
 
-def project_totals(ledger_path: Path | None, snapshot: Snapshot, advance: float = 0) -> tuple[float, float] | None:
-    if ledger_path is None:
-        return None
-    try:
-        ledger = json.loads(ledger_path.read_text("utf8"))
-        live = {job.job_id: job for job in snapshot.jobs}
-        elapsed = cores = 0.0
-        seen = set()
-        for job in ledger["jobs"]:
-            identifier = job.get("id")
-            if identifier in seen and identifier is not None:
-                continue
-            seen.add(identifier)
-            seconds = job.get("actual_elapsed_s")
-            if seconds is None:
-                current = live.get(identifier)
-                seconds = current.elapsed_s if current and current.elapsed_s is not None else job.get("observed_elapsed_s", 0)
-                if current and current.in_queue and current.state in RUNNING:
-                    seconds += advance
-            elapsed += max(0, seconds)
-            cores += max(0, seconds)*job.get("mpi_tasks", 0)/3600
-        return elapsed, cores
-    except (OSError, ValueError, TypeError, KeyError):
-        return None
+def job_totals(snapshot: Snapshot, advance: float = 0) -> tuple[float, float]:
+    """Run time and core hours of the listed jobs (queued, running, ended today).
+
+    Each job counts once: its run time times its allocated CPUs. Running jobs
+    advance with the interpolated clock between refreshes.
+    """
+    elapsed = cores = 0.0
+    for job in snapshot.jobs:
+        seconds = job.elapsed_s or 0
+        if job.in_queue and job.state in RUNNING:
+            seconds += advance
+        elapsed += max(0, seconds)
+        cores += max(0, seconds)*max(0, job.cpus)/3600
+    return elapsed, cores
 
 
 def pending_seconds(job: Job, snapshot: Snapshot, advance: float = 0) -> float | None:

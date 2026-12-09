@@ -7,7 +7,7 @@ import unittest
 
 from scnet_mcp.config import BridgeError, Cluster, Settings
 from scnet_mcp.monitor import (Job, MARKERS, SlurmMonitor, Snapshot, duration_seconds,
-                               parse_progress, parse_snapshot, pending_seconds, project_totals)
+                               parse_progress, parse_snapshot, pending_seconds, job_totals)
 from scnet_mcp.transport import Result
 
 
@@ -76,18 +76,17 @@ class MonitorTests(unittest.TestCase):
         self.assertNotIn("work_total", result)
         self.assertTrue(parse_progress(mesh+"JOB DONE.\n")["native_footer"])
 
-    def test_ledger_totals_include_failed_time_and_use_live_job_once(self):
-        snapshot = Snapshot([Job("102", "current", "RUNNING", 200, in_queue=True)], "2026-10-18T12:30:00+0800")
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder)/"ledger.json"
-            path.write_text(json.dumps({"jobs": [
-                {"id": "100", "actual_elapsed_s": 100, "mpi_tasks": 32, "status": "FAILED"},
-                {"id": "101", "actual_elapsed_s": 300, "mpi_tasks": 64, "status": "COMPLETED"},
-                {"id": "102", "actual_elapsed_s": None, "mpi_tasks": 128},
-                {"id": "102", "actual_elapsed_s": None, "mpi_tasks": 128}]}), encoding="utf8")
-            seconds, hours = project_totals(path, snapshot, advance=10)
-            self.assertEqual(seconds, 610)
-            self.assertAlmostEqual(hours, (100*32+300*64+210*128)/3600)
+    def test_job_totals_count_listed_jobs_and_advance_running_ones(self):
+        snapshot = Snapshot([Job("26385733_0", "lw", "RUNNING", 3600, cpus=64, in_queue=True),
+                             Job("26385733_1", "lw", "RUNNING", 1800, cpus=64, in_queue=True),
+                             Job("26385733_3", "lw", "PENDING", 0, cpus=64, in_queue=True),
+                             Job("26385700", "scf", "COMPLETED", 600, cpus=32),
+                             Job("26385701", "scf", "FAILED", None, cpus=32)], "2026-12-09T12:30:00+0800")
+        seconds, hours = job_totals(snapshot, advance=60)
+        self.assertEqual(seconds, 3660+1860+600)
+        self.assertAlmostEqual(hours, ((3660+1860)*64+600*32)/3600)
+        # Between refreshes the total keeps rising with the running jobs.
+        self.assertGreater(job_totals(snapshot, advance=120)[1], hours)
 
     def test_fetch_preserves_snapshot_on_network_or_output_failure(self):
         class FakeBridge:

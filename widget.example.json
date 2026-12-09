@@ -5,6 +5,5 @@
   "always_on_top": true,
   "opacity": 0.97,
   "watched_jobs": [],
-  "job_logs": {},
-  "project_ledger": null
+  "job_logs": {}
 }
