@@ -59,19 +59,29 @@ def estimate_progress(progress: dict, *, now: float, previous: dict | None = Non
                 break
             samples.append([sample[0], sample[1]])
     intervals = [b[0]-a[0] for a, b in zip(samples, samples[1:])]
-    interval = median(intervals[-5:]) if intervals else 60
+    # Plateaus are stored compactly, so the smallest recent gap is the refresh interval.
+    interval = min(intervals[-5:]) if intervals else 60
     # Discard clock changes and long disconnected gaps; do not infer speed there.
     if samples and (now <= samples[-1][0] or now-samples[-1][0] > max(600, 4*interval)):
         samples = []
-    samples = [sample for sample in samples if sample[0] >= now-600]
     samples.append([now, current])
-    samples = samples[-32:]
+    kept = [sample for sample in samples if sample[0] >= now-600]
+    if kept[-1][1]-kept[0][1] < 5:
+        # Slow counters (a step every few minutes) would give a speed from one or
+        # two steps; keep up to an hour until five steps are in view.
+        kept = [sample for sample in samples if sample[0] >= now-3600]
+    # Keep only the first and last sample of a plateau, so 32 entries span many steps.
+    samples = [sample for index, sample in enumerate(kept)
+               if index in (0, len(kept)-1) or not kept[index-1][1] == sample[1] == kept[index+1][1]][-32:]
     result["eta_samples"] = samples
-    last_change = samples[0][0]
-    for a, b in zip(samples, samples[1:]):
-        if b[1] > a[1]:
-            last_change = b[0]
-    if now-last_change >= min(600, max(180, 3*interval)):
+    changes = [b[0] for a, b in zip(samples, samples[1:]) if b[1] > a[1]]
+    last_change = changes[-1] if changes else samples[0][0]
+    gaps = [b-a for a, b in zip(changes, changes[1:])]
+    patience = min(600, max(180, 3*interval))
+    if gaps:
+        # A counter that normally steps every few minutes is not stalled between steps.
+        patience = max(patience, min(1800, 2*median(gaps[-5:])))
+    if now-last_change >= patience:
         return {**result, "eta_state": "stalled"}
     span = now-samples[0][0]
     advanced = current-samples[0][1]
@@ -79,7 +89,7 @@ def estimate_progress(progress: dict, *, now: float, previous: dict | None = Non
         return {**result, "eta_state": "collecting"}
     speed = advanced/span
     return {**result, "eta_state": "estimated", "eta_seconds": (total-current)/speed,
-            "eta_rate": speed, "eta_window_s": span}
+            "eta_rate": speed, "eta_window_s": span, "eta_steps": advanced}
 
 
 def _span(seconds: float) -> str:
@@ -113,8 +123,13 @@ def eta_labels(progress: dict, *, recent: bool, running: bool, age_s: float | No
                     f"{_span(age_s)}前的估算，已扣除经过时间；数据更新后重新估算")
         return "预计剩余：等待同步", "数据更新后继续估算"
     if state == "estimated":
-        return ("本阶段剩余约 "+_span(progress["eta_seconds"]),
-                f"最近 {max(1, math.ceil(progress['eta_window_s']/60))} 分钟速度 · {progress['eta_rate']*60:,.1f} {progress.get('work_unit', '点')}/分")
+        note = (f"最近 {max(1, math.ceil(progress['eta_window_s']/60))} 分钟速度 · "
+                f"{progress['eta_rate']*60:,.1f} {progress.get('work_unit', '点')}/分")
+        steps = progress.get("eta_steps")
+        if isinstance(steps, int) and steps < 5:
+            # One or two slow steps give a rough speed; say so instead of implying precision.
+            note += f" · 仅 {steps} 步，误差较大"
+        return ("本阶段剩余约 "+_span(progress["eta_seconds"]), note)
     if _array_estimate(progress):
         # Per-task progress has no known total; the array's finished tasks give a typical duration.
         return ("数组全部完成约需 "+_span(progress["array_eta_s"]),

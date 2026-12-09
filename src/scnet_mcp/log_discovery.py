@@ -5,6 +5,7 @@ import re
 import shlex
 
 from .bridge import quote
+from .environments import _heredocs
 
 SCRIPT_MARKER = "__SCNET_WIDGET_SCRIPT__"
 
@@ -82,18 +83,45 @@ def _scan(output: str, identifier: str) -> tuple[str | None, list[str], list[str
     if "_" in identifier:
         variables["SLURM_ARRAY_JOB_ID"], variables["SLURM_ARRAY_TASK_ID"] = identifier.split("_", 1)
 
+    arrays = {}  # name=(a b c) with literal elements, for ${name[$task]}
+
+    def lookup(match):
+        name, index, operator, default, plain = match.groups()
+        if plain:
+            value = variables.get(plain)
+        elif index is not None:
+            index = index.strip()
+            index = variables.get(index.strip("${}")) if not index.isdigit() else index
+            values = arrays.get(name)
+            value = (values[int(index)] if values and index and index.isdigit()
+                     and int(index) < len(values) else None)
+        else:
+            value = variables.get(name)
+            # ${VAR:-default}: a literal default stands in for an unset variable.
+            if operator in {":-", "-", ":=", "="} and not value and default and "$" not in default:
+                value = default
+            elif operator in {":+", "+"}:
+                value = None  # Alternate-value expansion is not resolved.
+        return value if value else "$UNKNOWN"
+
     def expand(value):
-        value = re.sub(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))",
-                       lambda match: variables.get(match[1] or match[2], "$UNKNOWN"), value)
+        value = re.sub(r"\$\{([A-Za-z_]\w*)(?:\[([^\]]+)\])?(?:(:?[-?=+])([^}]*))?\}|\$([A-Za-z_]\w*)", lookup, value)
         return value if not any(c in value for c in "$`*?\n") else ""
 
     cwd = directory
     recent = []
     depth = 0
+    heredocs = []
     # Only straight-line literal assignments/cd and simple redirects are supported.
     # A cd inside control flow or a function body makes cwd unknown until another
     # literal absolute cd; blocks without cd keep the current directory.
     for line in script.replace("\\\n", " ").splitlines():
+        if heredocs:  # Embedded Python or input text is data, not shell.
+            delimiter, strip_tabs = heredocs[0]
+            if (line.lstrip("\t") if strip_tabs else line).rstrip("\r") == delimiter:
+                heredocs.pop(0)
+            continue
+        heredocs.extend(_heredocs(line))
         line = line.strip()
         if not line or line.startswith("#"):
             continue
@@ -112,14 +140,20 @@ def _scan(output: str, identifier: str) -> tuple[str | None, list[str], list[str
             continue
         if tokens[0] in BLOCK_OPEN or tokens[0] == "function" or re.fullmatch(r"[A-Za-z_]\w*\(\)", tokens[0]):
             continue
-        assignment = re.fullmatch(r"(?:export\s+)?([A-Za-z_]\w*)=(.*)", line)
+        assignment = re.fullmatch(r"(?:export\s+|readonly\s+)?([A-Za-z_]\w*)=(.*)", line)
         if assignment:
+            name, value = assignment[1], assignment[2]
+            listing = re.fullmatch(r"\((.*)\)\s*(?:#.*)?", value)
             try:
-                values = shlex.split(assignment[2], comments=True)
-                if len(values) == 1:
-                    variables[assignment[1]] = expand(values[0])
+                if listing:
+                    items = [expand(item) for item in shlex.split(listing[1], comments=True)]
+                    arrays[name] = items if all(items) else None
+                else:
+                    values = shlex.split(value, comments=True)
+                    # Anything unresolved becomes unknown, never an empty path part.
+                    variables[name] = expand(values[0]) if len(values) == 1 else ""
             except ValueError:
-                pass
+                variables[name] = ""
         if tokens[0] == "cd":
             target = expand(tokens[-1])
             cwd = relative_path(target, root, cwd or "") if target and (cwd is not None or target.startswith("/")) else None
@@ -191,13 +225,19 @@ widget_read_log() {
     printf '\n'
     # Long ASCII banners (EPW) push the program line past the head.
     head -c 16384 -- "$file" | grep -m 1 -aE '^[[:space:]]*Program [A-Za-z0-9]+ v' | cut -c 1-120 || true
+    # EPW prints stage totals once, mid-file; keep them ahead of the tail so the
+    # tail's own stage markers still win.
+    if head -c 16384 -- "$file" | grep -q 'Program EPW'; then
+      head -c 4194304 -- "$file" | grep -aE 'Size of [kq] point mesh for interpolation|We only need to compute|Self-Energy in the Migdal|Wannierization on' |
+        tail -n 6 | cut -c 1-120 || true
+    fi
     tail -c 6144 -- "$file" | tail -n 160
   else
     cat -- "$file"
   fi
   # EPW never prints the coarse q grid; take nq1..nq3 from the same-named input.
   local input="${file%.*}.in" real
-  if [[ "$file" != "$input" ]] && head -c 4096 -- "$file" | grep -q 'Program EPW'; then
+  if [[ "$file" != "$input" ]] && head -c 16384 -- "$file" | grep -q 'Program EPW'; then
     real=$(realpath -e -- "$input" 2>/dev/null) || real=''
     case "$real" in "$root"/*)
       if test -f "$real" && test "$(stat -c %s -- "$real")" -le 65536; then

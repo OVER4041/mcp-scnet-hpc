@@ -91,6 +91,8 @@ class ScriptDiscoveryTests(unittest.TestCase):
             text = records[0][2]
             self.assertIn("Program EPW v.5.8.1", text)
             self.assertIn("__SCNET_INPUT__ nq1 = 4 nq2 = 4 nq3 = 4", text)
+            # Mid-file stage lines come before the tail, so the tail's markers still win.
+            self.assertLess(text.index("Wannierization on"), text.rindex("q(  1 ) = ("))
 
 
 class EpwStageTests(unittest.TestCase):
@@ -128,6 +130,101 @@ class EpwStageTests(unittest.TestCase):
         self.assertEqual(starting["phase"], "initializing")
         self.assertEqual(evidence_rank(finished), evidence_rank(starting))  # newest file decides
         self.assertGreater(evidence_rank(parse_progress(COARSE, "epw.out")), evidence_rank(finished))
+
+
+LINEWIDTH_SCRIPT = """set -euo pipefail
+py=/opt/python
+project=$PWD
+kfines=(96 144 144)
+widths=(0.005 0.005 0.0025)
+task=${SLURM_ARRAY_TASK_ID:?}
+kfine=${kfines[$task]}
+width=${widths[$task]}
+fermi=$("$py" -B - "$project/mu.json" <<'PY'
+import json, math, sys
+d = json.load(open(sys.argv[1]))
+if (d["grid"] != 96
+        or d["T"] != 300):
+    raise SystemExit("mismatch")
+print(d["fermi"])
+PY
+)
+run="$project/phe/lw_k${kfine}_b${width}"
+if [[ -e $run ]]; then
+    exit 2
+fi
+mkdir -p "$run.partial/out"
+cd "$run.partial"
+for path in crystal.fmt epwdata.fmt; do
+    cp -- "$project/coarse_k12/$path" "$path"
+done
+srun epw.x -npool 32 -in epw_linewidth.in > epw_linewidth.out
+cd "$project"
+"""
+SELFENERGY = BANNER + """     Size of q point mesh for interpolation:        255
+     We only need to compute      255 q-points
+     Phonon (Imaginary) Self-Energy in the Migdal Approximation
+     ismear =     1 iq =      57 coord.:   0.65000  0.15000  0.00000 wt:   1.00000 Temp:  300.000K
+     lambda___(   1 )=***************   gamma___=       0.000000 meV   omega=      9.6899 meV
+     Number of (k,k+q) pairs on the Fermi surface:    13700 out of   884736
+     ismear =     1 iq =      58 coord.:   0.70000  0.15000  0.00000 wt:   1.00000 Temp:  300.000K
+"""
+
+
+class LinewidthArrayTests(unittest.TestCase):
+    def test_array_elements_and_required_variables_select_the_task_directory(self):
+        for task, folder in (("0", "lw_k96_b0.005"), ("2", "lw_k144_b0.0025")):
+            metadata = (f"/home/user\nJobId=20{task} ArrayJobId=100 ArrayTaskId={task} "
+                        "WorkDir=/home/user/calc StartTime=2026-12-09T12:21:24\n")
+            _, candidates = discovery_paths(metadata+SCRIPT_MARKER+"\n"+LINEWIDTH_SCRIPT, "100_"+task)
+            self.assertEqual(candidates, [f"calc/phe/{folder}.partial/epw_linewidth.out"])
+
+    def test_unknown_values_never_become_empty_path_parts(self):
+        script = 'base=$(pwd)\nfirst=${UNSET:+x}\ncd "$base/$first"\nepw.x > epw.out\n'
+        _, candidates = discovery_paths(METADATA+SCRIPT_MARKER+"\n"+script, "101")
+        self.assertEqual(candidates, ["calc/epw-101.out"])
+        script = 'name=${LABEL:-fallback}\ncd "$name"\nepw.x > epw.out\n'
+        self.assertIn("calc/fallback/epw.out", discovery_paths(METADATA+SCRIPT_MARKER+"\n"+script, "101")[1])
+
+    def test_phonon_self_energy_counts_fine_q_points(self):
+        progress = parse_progress(SELFENERGY, "epw_linewidth.out")
+        self.assertEqual(progress["phase_label"], "EPW · 声子自能（线宽）")
+        self.assertEqual((progress["work_current"], progress["work_total"]), (58, 255))
+        self.assertIn("已完成 58/255 个细网格 q 点", calculation_labels(progress)[2])
+        self.assertEqual(epw_stage(SELFENERGY+"     Total program execution\n")["phase"], "finished")
+
+
+class SlowCounterEstimateTests(unittest.TestCase):
+    def test_one_step_every_few_minutes_gives_a_steady_estimate(self):
+        from scnet_mcp.eta import estimate_progress
+        result, labels = None, []
+        for minute in range(0, 61):
+            now = 10_000+minute*60
+            current = 50+int(minute*60/150)  # one fine q point every 150 s
+            progress = {"job_id": "1", "program": "EPW", "phase": "phonon_selfenergy",
+                        "work_current": current, "work_total": 255}
+            result = estimate_progress(progress, now=now, previous=result)
+            labels.append(result["eta_state"])
+        self.assertNotIn("stalled", labels[10:])
+        self.assertEqual(result["eta_state"], "estimated")
+        expected = (255-result["work_current"])*150
+        self.assertLess(abs(result["eta_seconds"]-expected)/expected, 0.12)
+        self.assertLessEqual(len(result["eta_samples"]), 32)
+        from scnet_mcp.eta import eta_labels
+        self.assertNotIn("误差较大", eta_labels(result, recent=True, running=True)[1])
+        early = estimate_progress({"job_id": "1", "phase": "x", "work_current": 51, "work_total": 255}, now=10_200,
+                                  previous=estimate_progress({"job_id": "1", "phase": "x", "work_current": 50,
+                                                              "work_total": 255}, now=10_000))
+        self.assertIn("仅 1 步，误差较大", eta_labels(early, recent=True, running=True)[1])
+
+    def test_a_real_stop_is_still_reported_as_stalled(self):
+        from scnet_mcp.eta import estimate_progress
+        result = None
+        for minute in range(0, 90):
+            current = 50+min(minute, 40)*60//150  # stops after 40 minutes
+            result = estimate_progress({"job_id": "1", "phase": "x", "work_current": current, "work_total": 255},
+                                       now=10_000+minute*60, previous=result)
+        self.assertEqual(result["eta_state"], "stalled")
 
 
 if __name__ == "__main__":

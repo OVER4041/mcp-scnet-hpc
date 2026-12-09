@@ -163,6 +163,7 @@ EPW_STAGES = (
     (r"Reading Hamiltonian, Dynamical matrix and EP vertex|Finished reading Wann rep data", "checkpoint_loaded", "EPW · 已读 Wannier 数据"),
     (r"Size of [kq] point mesh for interpolation", "mesh_setup", "EPW · 准备细网格"),
     (r"We only need to compute", "fine_grid", "EPW · 细网格计算"),
+    (r"Phonon \(Imaginary\) Self-Energy|^\s*ismear\s*=\s*\d+\s+iq\s*=", "phonon_selfenergy", "EPW · 声子自能（线宽）"),
     (r"^\s*JOB DONE\.|Total program execution", "finished", "EPW · 程序正常结束"),
 )
 
@@ -180,6 +181,14 @@ def epw_stage(text: str) -> dict:
         if 0 <= current <= total and total > 0:
             result.update(work_current=current, work_total=total,
                           work_unit="个 k 点" if phase == "bloch2wane" else "个 q 点")
+    elif phase in {"fine_grid", "phonon_selfenergy"}:
+        # Phonon self-energy reports each finished fine q as "ismear = 1 iq = 58 ...".
+        done = re.findall(r"^\s*ismear\s*=\s*\d+\s+iq\s*=\s*(\d+)", text, re.M)
+        totals = re.findall(r"We only need to compute\s+(\d+)\s+q-points", text)
+        if done and totals:
+            current, total = int(done[-1]), int(totals[-1])
+            if 0 <= current <= total and total > 0:
+                result.update(work_current=current, work_total=total, work_unit="个细网格 q 点")
     elif phase == "coarse_elph":
         done = re.findall(r"^\s*q\(\s*(\d+)\s*\)\s*=", text, re.M)
         irreducible = re.findall(r"irreducible q point #\s*(\d+)", text)
