@@ -9,9 +9,9 @@ from test_log_discovery import LogDiscoveryTests
 from test_monitor import response
 
 try:
-    from scnet_mcp.widget import job_progress, short_progress
+    from scnet_mcp.widget import job_progress, memory_label, short_progress
 except ImportError:  # tkinter is optional on headless systems
-    job_progress = short_progress = None
+    job_progress = memory_label = short_progress = None
 
 
 def queue(*rows):
@@ -128,6 +128,17 @@ class CachedEstimateTests(unittest.TestCase):
         legacy = Snapshot([], "2026-10-18T12:00:00+0800", progress={"job_id": "101", "iteration": 2})
         self.assertEqual(job_progress(legacy, "101")["iteration"], 2)
         self.assertEqual(job_progress(legacy, "102"), {})
+
+
+@unittest.skipIf(memory_label is None, "tkinter unavailable")
+class MemoryLabelTests(unittest.TestCase):
+    def test_mem_zero_means_whole_node_not_zero_mib(self):
+        # squeue %m and sacct ReqMem report --mem=0 as 0 (all memory of the node).
+        for value in ("0", "0M", "0n", "0G"):
+            self.assertEqual(memory_label(value), "整节点内存")
+        self.assertEqual(memory_label("32G"), "32 GiB")
+        self.assertEqual(memory_label("512M"), "512 MiB")
+        self.assertEqual(memory_label(""), "—")
 
 
 if __name__ == "__main__":

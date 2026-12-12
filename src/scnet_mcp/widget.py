@@ -77,6 +77,9 @@ def memory_label(value: str) -> str:
     if not match:
         return value or "—"
     number, unit = float(match[1]), match[2].upper()
+    if number == 0:
+        # Slurm reports --mem=0 (all memory of each allocated node) as 0.
+        return "整节点内存"
     gib = number * {"": 1/1024, "K": 1/1024**2, "M": 1/1024, "G": 1, "T": 1024, "P": 1024**2}[unit]
     return f"{gib:g} GiB" if gib >= 1 else f"{gib*1024:g} MiB"
 
