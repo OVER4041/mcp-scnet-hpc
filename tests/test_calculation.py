@@ -48,6 +48,35 @@ class CalculationTests(unittest.TestCase):
         self.assertEqual(estimate_progress(result, now=1000)['eta_state'], 'iteration')
         self.assertIn('相对变化', calculation_labels(result)[2])
 
+    def test_bte_iterations_extrapolate_to_eps_from_control(self):
+        # Live alas_epc/kappa/sheng_q60 log: two iterations, ~4212 s each, change x0.715.
+        text = ('ShengBTE 2.1.0\n Info: Temperature=   300.0\n'
+                ' Info: Iteration : 1          Timer : 19376.832 seconds\n'
+                ' Info: Relative change =  2.467095292733248E-002\n'
+                ' Info: Iteration : 2          Timer : 23588.530 seconds\n'
+                ' Info: Relative change =  1.764589622806922E-002\n'
+                '\n__SCNET_CONTROL__ eps = 1.0e-6 maxiter = 300 \n')
+        result = parse_progress(text)
+        self.assertEqual(result['bte_eps'], 1e-6)
+        self.assertEqual(result['bte_maxiter'], 300)
+        self.assertEqual([item[0] for item in result['bte_history']], [1, 2])
+        estimate = estimate_progress(result, now=1000, elapsed_s=24588)
+        self.assertEqual(estimate['eta_state'], 'iteration_estimated')
+        self.assertEqual(estimate['eta_iterations'], 30)  # log(1e-6/1.76e-2)/log(0.715)
+        self.assertAlmostEqual(estimate['eta_seconds'], 30*4211.698-1000, delta=1)
+        label, note = eta_labels(estimate, recent=True, running=True)
+        self.assertTrue(label.startswith('收敛外推约 1天'))
+        self.assertIn('还需约 30 次迭代', note)
+        self.assertIn('误差较大', note)
+        # Without CONTROL the ShengBTE default eps (1e-5) applies; maxiter caps the count.
+        capped = parse_progress(text.replace('eps = 1.0e-6 maxiter = 300', 'maxiter = 10'))
+        estimate = estimate_progress(capped, now=1000)
+        self.assertEqual(estimate['eta_iterations'], 8)
+        self.assertIn('maxiter', eta_labels(estimate, recent=True, running=True)[1])
+        # A change that does not fall gives no extrapolation.
+        rising = parse_progress(text.replace('1.764589622806922E-002', '3.0E-002'))
+        self.assertEqual(estimate_progress(rising, now=1000)['eta_state'], 'iteration_diverging')
+
     def test_temperature_change_resets_old_iteration_and_error(self):
         result = parse_progress('ShengBTE 2.1.0\nTemperature=300\nInfo: Iteration : 10\nRelative change = 1e-7\nTemperature=400')
         self.assertEqual(result['temperature_k'], 400)

@@ -33,6 +33,11 @@ def parse_calculation(text: str, path: str = "") -> dict:
     temperature = None
     threshold = None
     cycle = 0
+    sheng_iterations = []  # [iteration, timer seconds, relative change] for this temperature
+    control = {}
+    if is_sheng and "__SCNET_CONTROL__" in text:
+        tail = text.rpartition("__SCNET_CONTROL__")[2].splitlines()[0]
+        control = {key.lower(): number(value) for key, value in re.findall(r"\b(eps|maxiter)\s*=\s*("+NUMBER+")", tail, re.I)}
 
     def phase(name, label, **values):
         nonlocal result
@@ -48,6 +53,7 @@ def parse_calculation(text: str, path: str = "") -> dict:
             if match:
                 temperature = number(match[1])
                 cycle += 1
+                sheng_iterations = []
                 phase("bte_temperature", "声子 BTE · 温度计算")
             if "about to obtain the spectrum" in line:
                 phase("spectrum", "声子谱 · 计算中")
@@ -62,12 +68,21 @@ def parse_calculation(text: str, path: str = "") -> dict:
                 phase("matrix_complete", "三声子散射 · 矩阵元已完成")
             if "start calculating kappa" in line:
                 phase("bte_rta", "声子 BTE · RTA 热导")
-            match = re.search(r"Iteration\s*:\s*(\d+)", line)
+            match = re.search(r"Iteration\s*:\s*(\d+)(?:\s+Timer\s*:\s*("+NUMBER+r"))?", line)
             if match:
                 phase("bte_iteration", "声子 BTE · 迭代求解", iteration=int(match[1]))
+                sheng_iterations.append([int(match[1]), number(match[2]) if match[2] else None, None])
+                # Convergence history for the remaining-time extrapolation (bounded).
+                result["bte_history"] = sheng_iterations[-6:]
+                if control.get("eps") and control["eps"] > 0:
+                    result["bte_eps"] = control["eps"]
+                if control.get("maxiter"):
+                    result["bte_maxiter"] = int(control["maxiter"])
             match = re.search(r"Relative change\s*=\s*("+NUMBER+r")", line, re.I)
             if match:
                 result["relative_change"] = number(match[1])
+                if sheng_iterations and sheng_iterations[-1][2] is None:
+                    sheng_iterations[-1][2] = result["relative_change"]
             if "converged kappa tensor" in line:
                 result["solver_converged"] = True
             if "normal exit after" in line or "onlyharmonic=.true., stopping here" in line:

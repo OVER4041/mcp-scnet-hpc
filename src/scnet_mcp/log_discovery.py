@@ -245,6 +245,16 @@ widget_read_log() {
       fi;;
     esac
   fi
+  # ShengBTE prints neither its convergence threshold nor iteration limit; take
+  # eps and maxiter from CONTROL next to the log.
+  if head -c 16384 -- "$file" | grep -qaE '^[[:space:]]*ShengBTE[[:space:]]+[0-9]'; then
+    real=$(realpath -e -- "$(dirname -- "$file")/CONTROL" 2>/dev/null) || real=''
+    case "$real" in "$root"/*)
+      if test -f "$real" && test "$(stat -c %s -- "$real")" -le 65536; then
+        printf '\n__SCNET_CONTROL__ %s\n' "$(grep -ioE '\b(eps|maxiter)[[:space:]]*=[[:space:]]*[-+0-9.eEdD]+' -- "$real" | head -n 2 | tr '\n' ' ')"
+      fi;;
+    esac
+  fi
   } | tr -d '\000'
   printf '\0'
 }
